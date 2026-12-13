@@ -43,7 +43,13 @@ class IOTranscript:
             self._lines.clear()
             self._line_counts.clear()
         pending = len(self.entries) - len(self._line_counts)
-        for entry in reversed(list(islice(reversed(self.entries), pending))):
+        if not pending:
+            return
+        # Stream full rewraps directly from scrollback. For an incremental
+        # redraw, visit only the newly appended suffix of the deque.
+        entries = (self.entries if not self._line_counts
+                   else reversed(list(islice(reversed(self.entries), pending))))
+        for entry in entries:
             before = len(self._lines)
             for raw in entry.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n"):
                 text = raw if raw.isprintable() else "".join(char if char.isprintable() else " " for char in raw)

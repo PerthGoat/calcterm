@@ -51,7 +51,7 @@ def integer(value, label="Argument", minimum=None):
     return int(value)
 
 
-def scalar(value):
+def scalar(value) -> sp.Expr:
     if not is_scalar(value):
         raise CalcError("Expected a scalar expression.")
     return value
@@ -69,16 +69,22 @@ def sequence(value):
     return value
 
 
+def scalar_list(value):
+    """Validate arithmetic operands before passing list elements to SymPy."""
+    return [scalar(item) for item in sequence(value)]
+
+
 def matrix(value):
     if not isinstance(value, sp.MatrixBase):
         raise CalcError("Expected a matrix such as [[1, 2], [3, 4]].")
     return value
 
 
-def vector(value):
+def vector(value) -> sp.MatrixBase:
     if isinstance(value, sp.Tuple):
-        return sp.ImmutableMatrix(list(value))
-    if 1 not in matrix(value).shape:
+        return sp.ImmutableMatrix(scalar_list(value))
+    value = matrix(value)
+    if 1 not in value.shape:
         raise CalcError("Expected a row or column vector.")
     return value
 
@@ -164,26 +170,36 @@ def list_function(name, values):
     if name == "seq":
         variable, first, last, *step = rest
         variable = symbol(variable)
-        step = step[0] if step else sp.S.One
-        count = sp.floor((last - first) / step)
-        return sp.Tuple(*(scalar(value).subs(variable, first + i * step) for i in range(integer(count) + 1)))
+        expression = scalar(value)
+        first, last = scalar(first), scalar(last)
+        step = scalar(step[0]) if step else sp.S.One
+        if step.is_zero:
+            raise CalcError("Sequence step must be nonzero.")
+        count = integer(sp.floor((last - first) / step))
+        return sp.Tuple(*(expression.subs(variable, first + i * step) for i in range(count + 1)))
     if name == "mat▶list":
         return sp.Tuple(*matrix(value))
     if name == "cumSum" and isinstance(value, sp.MatrixBase):
-        return sp.ImmutableMatrix(*value.shape, lambda row, col: sp.Add(*(value[i, col] for i in range(row + 1))))
-    data = sequence(value)
+        # Each entry only needs the cumulative total one row above it.
+        totals = value.flat()
+        for index in range(value.cols, len(totals)):
+            totals[index] += totals[index - value.cols]
+        return sp.ImmutableMatrix(*value.shape, totals)
     if name in ("sum", "product"):
+        data = sequence(value)
         start = integer(rest[0], "Start", 1) - 1 if rest else 0
         end = integer(rest[1], "End", 1) if len(rest) == 2 else len(data)
-        return (sp.Add if name == "sum" else sp.Mul)(*data[start:end])
+        return (sp.Add if name == "sum" else sp.Mul)(*map(scalar, data[start:end]))
+    data = scalar_list(value)
     if name == "cumSum":
         return sp.Tuple(*accumulate(data))
     if name == "Δlist":
         return sp.Tuple(*(right - left for left, right in zip(data, data[1:])))
     if name == "polyEval":
+        point = scalar(rest[0])
         result = sp.S.Zero
         for coefficient in data:
-            result = result * scalar(rest[0]) + scalar(coefficient)
+            result = result * point + coefficient
         return result
     columns = integer(rest[0], "Columns", 1) if rest else 1
     rows = (len(data) + columns - 1) // columns
@@ -225,12 +241,17 @@ def matrix_function(name, values, random):
     if name in ("unitV", "crossP", "dotP"):
         first = vector(value)
         if name == "unitV":
-            return first / first.norm()
+            length = first.norm()
+            if not len(first) or length.is_zero:
+                raise CalcError("A unit vector requires a nonzero vector.")
+            return first / length
         second = vector(rest[0])
         if name == "dotP":
             return first.dot(second)
         if len(first) == len(second) == 2:
-            result = sp.ImmutableMatrix([0, 0, first[0] * second[1] - first[1] * second[0]])
+            x1, y1 = first.flat()
+            x2, y2 = second.flat()
+            result = sp.ImmutableMatrix([0, 0, x1 * y2 - y1 * x2])
             return result.T if first.rows == 1 else result
         return first.cross(second)
     if name == "simult" and isinstance(rest[0], sp.Tuple):
@@ -245,11 +266,11 @@ def matrix_function(name, values, random):
             if tolerance is None:
                 return value.det()
             _, upper, swaps = value.LUdecomposition(iszerofunc=zero)
-            return (-1) ** len(swaps) * sp.prod(item if not zero(item) else 0 for item in upper.diagonal())
+            return (-1) ** len(swaps) * sp.Mul(*(sp.S.Zero if zero(item) else item for item in upper.diagonal()))
         if name == "ref":
             return value.echelon_form(iszerofunc=zero)
         if name == "rref":
-            return value.rref(iszerofunc=zero)[0]
+            return sp.ImmutableMatrix(value.rref(iszerofunc=zero)[0])
         return value.LUsolve(matrix(rest[0]), iszerofunc=zero)
     if name == "augment":
         return value.row_join(matrix(rest[0]))
@@ -273,7 +294,7 @@ def matrix_function(name, values, random):
 
 
 def row_operation(name, value, indices, multiplier):
-    result = matrix(value).as_mutable()
+    result = sp.MutableDenseMatrix(matrix(value))
     rows = [integer(item, "Row", 1) - 1 for item in indices]
     if any(row >= result.rows for row in rows):
         raise CalcError("Row index is out of range.")
@@ -306,7 +327,7 @@ def angle_function(name, values, mode):
     return sp.atan2(other, value) / scale
 
 
-def convert(token, quantity, mode, base=None):
+def convert(token, quantity, mode, base=None, *, precision=50):
     value = quantity.value
     if token in ("▶Hex", "▶Bin", "▶Dec"):
         number = integer(value)
@@ -325,6 +346,14 @@ def convert(token, quantity, mode, base=None):
             degrees = sp.floor(absolute)
             minutes = sp.floor(60 * (absolute - degrees))
             seconds = sp.simplify(3600 * (absolute - degrees) - 60 * minutes)
+            if not isinstance(seconds, sp.Rational):
+                seconds = sp.N(seconds, precision)
+                if seconds >= 60:
+                    seconds = sp.S.Zero
+                    minutes += 1
+                    if minutes == 60:
+                        minutes = sp.S.Zero
+                        degrees += 1
             sign = "-" if converted.is_negative else ""
             return Quantity(value, presentation=f"{sign}{degrees}°{minutes}′{seconds}″")
         text = expression_text(converted)
@@ -335,21 +364,24 @@ def convert(token, quantity, mode, base=None):
         value = scalar(value)
         if token == "▶ln":
             return Quantity(value, presentation=expression_text(value))
-        base = scalar(base)
-        if base.is_positive is False or base == 1:
+        log_base = scalar(base)
+        if log_base.is_positive is False or log_base == 1:
             raise CalcError("A logarithm base must be positive and different from 1.")
-        logarithm = lambda argument: sp.log(argument, base, evaluate=False)
+
+        def logarithm(argument):
+            return sp.log(argument, log_base, evaluate=False)
+
         result = value.replace(lambda item: item.func == sp.log,
                                lambda item: logarithm(item.args[0]) / logarithm(sp.E))
         return Quantity(value, presentation=expression_text(result))
     scale = angle_scale(mode)
     if is_scalar(value):
         if token == "▶Polar":
-            radius, theta = sp.Abs(value), sp.arg(value) / scale
+            radius, theta = sp.Abs(value), sp.S.Zero if value.is_zero else sp.arg(value) / scale
             return Quantity(value, presentation=f"({expression_text(radius)})∠({expression_text(theta)})")
         if token == "▶Rect":
             return Quantity(sp.expand_complex(value))
-    coords = list(vector(value))
+    coords = vector(value).flat()
     if quantity.coordinates:
         coordinate_system, original_scale = quantity.coordinates
         radius, theta, *height = coords
@@ -367,15 +399,16 @@ def convert(token, quantity, mode, base=None):
     theta = sp.S.Zero if radius.is_zero else sp.atan2(y, x) / scale
     if token == "▶Sphere":
         z = height[0]
-        return Quantity(sp.Tuple(sp.sqrt(radius ** 2 + z ** 2), theta, sp.atan2(radius, z) / scale),
-                        coordinates=(token, scale))
+        distance = sp.sqrt(radius ** 2 + z ** 2)
+        phi = sp.S.Zero if distance.is_zero else sp.atan2(radius, z) / scale
+        return Quantity(sp.Tuple(distance, theta, phi), coordinates=(token, scale))
     return Quantity(sp.Tuple(radius, theta, *height), coordinates=(token, scale))
 
 
-def equation_expression(value):
+def equation_expression(value) -> sp.Expr:
     if isinstance(value, sp.Equality):
-        return value.lhs - value.rhs
-    return value if isinstance(value, (Relational, BooleanFunction)) else scalar(value)
+        return scalar(value.lhs) - scalar(value.rhs)
+    return scalar(value)
 
 
 def solve(values, real=True):
@@ -383,12 +416,15 @@ def solve(values, real=True):
     variables = tuple(map(symbol, variable)) if isinstance(variable, sp.Tuple) else (symbol(variable),)
     equations = list(expression) if isinstance(expression, sp.Tuple) else [expression]
     equations = [item for equation in equations for item in (equation.args if equation.func is sp.And else (equation,))]
+    if any(isinstance(item, BooleanFunction) for item in equations):
+        raise CalcError("Use a list of simultaneous equations or inequalities.")
     if any(isinstance(item, Relational) and not isinstance(item, sp.Equality) for item in equations):
-        result = sp.reduce_inequalities([item if isinstance(item, Relational) else sp.Eq(item, 0)
-                                         for item in equations], variables)
-        if result.func is sp.And:
-            result = sp.And(*(constraint for constraint in result.args if not constraint.has(sp.oo, -sp.oo)))
-        return result
+        # Real symbols keep artificial +/- infinity bounds out of disjoint solution intervals.
+        real_symbols = {var: sp.Dummy(var.name, real=True) for var in variables}
+        constraints = [item if isinstance(item, Relational) else sp.Eq(scalar(item), 0) for item in equations]
+        result = sp.reduce_inequalities([item.xreplace(real_symbols) for item in constraints],
+                                        list(real_symbols.values()))
+        return result.xreplace({dummy: var for var, dummy in real_symbols.items()})
     equations = [equation_expression(item) for item in equations]
     solutions = sp.solve(equations, variables, dict=True)
     rows = [tuple(solution.get(variable, variable) for variable in variables) for solution in solutions]
@@ -406,14 +442,14 @@ def algebra(name, values, precision):
         variable, guess = (symbol(target.lhs), scalar(target.rhs)) if isinstance(target, sp.Equality) else (symbol(target), 0)
         return sp.nsolve(equation_expression(value), variable, guess, prec=precision)
     expression = scalar(value)
-    variable = [symbol(rest[0])] if rest else []
+    variable = symbol(rest[0]) if rest else None
     if name == "comDenom":
         result = sp.together(expression)
-        return sp.collect(result, variable[0]) if variable else result
+        return sp.collect(result, variable) if variable is not None else result
     if name == "propFrac":
-        return sp.apart(expression, *variable)
+        return sp.apart(expression, variable)
     if name == "cFactor":
-        return sp.factor(expression, *variable, extension=sp.I)
+        return sp.factor(expression, variable, extension=sp.I) if variable is not None else sp.factor(expression, extension=sp.I)
     if name in ("getNum", "getDenom"):
         return sp.fraction(sp.cancel(expression))[name == "getDenom"]
     if name == "tExpand":
@@ -450,7 +486,11 @@ def calculus(name, values, precision):
         return sp.series(expression, variable, rest[1] if len(rest) == 2 else 0, order + 1).removeO()
     if name == "nDeriv":
         step = scalar(rest[0]) if rest else sp.Rational(1, 1000)
-        return sp.expand((expression.subs(variable, variable + step) - expression.subs(variable, variable - step)) / (2 * step))
+        if step.is_zero:
+            raise CalcError("Derivative step must be nonzero.")
+        upper = scalar(expression.subs(variable, variable + step))
+        lower = scalar(expression.subs(variable, variable - step))
+        return sp.expand((upper - lower) / (2 * step))
     return sp.idiff(expression, symbol(rest[0]), variable)
 
 
@@ -471,9 +511,15 @@ def solve_ode(value, variable, dependent):
             raise CalcError("Put the dependent function or its derivative on the left of an initial condition.")
         conditions[lhs] = rhs
     result = sp.dsolve(equation_expression(differential[0]), function, ics=conditions or None)
+
+    def solution(item):
+        if not isinstance(item, sp.Equality):
+            raise CalcError("Expected a differential equation solution.")
+        return item.rhs if item.lhs == function else item
+
     if isinstance(result, list):
-        return sp.Tuple(*(item.rhs if item.lhs == function else item for item in result))
-    return result.rhs if result.lhs == function else result
+        return sp.Tuple(*map(solution, result))
+    return solution(result)
 
 
 def text_value(value):
@@ -527,7 +573,10 @@ def base_function(name, values):
     bits = integer(rest[0], "Bit count") if rest else -1
     mask = (1 << 32) - 1
     number &= mask
-    signed = lambda number: number - (1 << 32) if number & (1 << 31) else number
+
+    def signed(number):
+        return number - (1 << 32) if number & (1 << 31) else number
+
     if name == "rotate":
         bits %= 32
         number = ((number << bits) | (number >> (32 - bits))) & mask
@@ -563,4 +612,6 @@ def extended_function(calculator, name, args):
         result = calculus(name, values, calculator.precision)
     else:
         result = base_function(name, values)
+    if not isinstance(result, sp.Basic):
+        raise CalcError(f"{name} did not produce a calculator value.")
     return Quantity(result).checked()

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from calc_term import ConsoleApp, Terminal, display_width, main
+from calc_term import ConsoleApp, HistoryEntry, Terminal, display_width, main
 from calcterm.io import IOTranscript
 
 
@@ -41,6 +41,15 @@ class IOTests(unittest.TestCase):
         self.assertIn(expected[0], "".join(content))
         self.assertIn(expected[-1], "".join(content))
         self.assertIn("F10 IO", self.app.frame(100, 24)[0][0])
+
+    def test_io_skips_rendering_hidden_history(self):
+        self.submit("3*7")
+        self.app.handle_key("F10")
+        with patch.object(HistoryEntry, "display_line", side_effect=AssertionError("Hidden history rendered")):
+            lines, _, _ = self.app.frame(80, 20)
+        self.assertIn("21", lines)
+        self.app.handle_key("ESC")
+        self.assertIn("3×7 = 21", "\n".join(self.app.frame(80, 20)[0]))
 
     def test_multiline_output_partial_output_and_errors_are_logged(self):
         self.submit(':forth ." first" cr ." second"')

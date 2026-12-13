@@ -1,6 +1,7 @@
 """Seeded, bounded fuzz cases that run with the regular unittest suite."""
 
 import itertools
+import json
 import operator
 from fractions import Fraction
 from pathlib import Path
@@ -14,6 +15,7 @@ from calcterm.core import CalcError, sp
 from calcterm.engine import Calculator
 from calcterm.forth import ForthInterpreter
 from calcterm.io import DISCARDED, IOTranscript
+from calcterm.syntax import expression_highlights
 from calcterm.terminal import Terminal
 
 
@@ -37,6 +39,86 @@ def expression(randomizer, depth):
 
 
 class FuzzTests(unittest.TestCase):
+    def test_matrix_column_totals_and_transpose_match_integer_oracle(self):
+        rng = random.Random(8293)
+        calculator = Calculator()
+        for case in range(100):
+            rows, columns = rng.randint(1, 8), rng.randint(1, 5)
+            data = [[rng.randint(-20, 20) for _ in range(columns)] for _ in range(rows)]
+            sums = [[sum(row[col] for row in data[:end]) for col in range(columns)]
+                    for end in range(1, rows + 1)]
+            with self.subTest(case=case, data=data):
+                self.assertEqual(calculator.calculate(f"cumSum({data})"), str(sums))
+                self.assertEqual(calculator.calculate("ansᵀ"), str([list(row) for row in zip(*sums)]))
+
+    def test_weighted_statistics_match_expanded_samples(self):
+        rng = random.Random(3218)
+        calculator = Calculator()
+        for case in range(80):
+            data = [rng.randint(-20, 20) for _ in range(rng.randint(1, 12))]
+            weights = [rng.randrange(4) for _ in data]
+            categories = [rng.randrange(3) for _ in data]
+            included = rng.sample(range(3), rng.randrange(4))
+            sample = sorted(x for x, w, category in zip(data, weights, categories)
+                            if category in included for _ in range(w))
+            statement = f"OneVar {data},{weights},{categories},{included}"
+            with self.subTest(case=case, statement=statement):
+                if not sample:
+                    with self.assertRaises(CalcError):
+                        calculator.calculate(statement)
+                    continue
+                calculator.calculate(statement)
+                half = len(sample) // 2
+                expected_median = Fraction(sample[half] + sample[(len(sample) - 1) // 2], 2)
+                self.assertEqual(calculator.statistics["medianX"], expected_median)
+                self.assertEqual(calculator.statistics["meanX"], Fraction(sum(sample), len(sample)))
+
+    def test_mixed_list_operands_are_rejected_without_changing_state(self):
+        rng = random.Random(1792)
+        calculator = Calculator()
+        calculator.calculate("42->saved")
+        for case in range(120):
+            data = [str(rng.randint(-4, 4)) for _ in range(rng.randint(1, 6))]
+            data.insert(rng.randrange(len(data) + 1), rng.choice(('""', '"a"', "True", "False", "[1,2]")))
+            name = rng.choice(("sum", "product", "cumSum", "Δlist", "unitV", "list▶mat"))
+            source = f"{name}([{','.join(data)}])->saved"
+            with self.subTest(case=case, source=source):
+                before = calculator.answer
+                with self.assertRaises(CalcError):
+                    calculator.calculate(source)
+                self.assertIs(calculator.answer, before)
+                self.assertIs(calculator.variables["saved"], before)
+                self.assertTrue(calculator.history[-1].is_error)
+
+    def test_quoted_text_preserves_operator_spellings_and_base_boundaries(self):
+        rng = random.Random(2955)
+        calculator = Calculator()
+        fragments = ('"', "\\", "\n", "0hAB", "0b2", "2_500", "(", ",", "→", "->", "=>", "π", "²", " ")
+        for case in range(120):
+            prefix = "".join(rng.choices(fragments, k=rng.randrange(12)))
+            quoted = json.dumps(prefix, ensure_ascii=False)
+            number = rng.randrange(4096)
+            with self.subTest(case=case, prefix=prefix):
+                literal = f"0h{number:X}"
+                result = calculator.calculate(f'{quoted} & string({literal})')
+                self.assertEqual(json.loads(result), prefix + str(number))
+                self.assertEqual(calculator.history[-1].source, f'{quoted} & string({number})')
+                with self.assertRaises(CalcError):
+                    calculator.calculate(f'{quoted} & string({literal}.2)')
+
+    def test_scrolled_highlighting_matches_full_tokenization(self):
+        rng = random.Random(3259)
+        fragments = ("sqrt(", "2.5e-10", "1e+3", "x", "ans", "True", "0hA", "_cm", "cos⁻¹(",
+                     ".*", "1/3_m", "xor", "1_2", "≤", "π", "√", ")+", "-", "[", "]", " ", '"a+b"', "!=",
+                     "**", "==", "<<", ">>", ">=", "<=")
+        for case in range(250):
+            source = "".join(rng.choices(fragments, k=rng.randrange(2, 60)))
+            start = rng.randrange(len(source))
+            stop = rng.randint(start + 1, len(source))
+            expected = [span for span in expression_highlights(source) if span[0] < stop and span[1] > start]
+            with self.subTest(case=case, source=source, start=start, stop=stop):
+                self.assertEqual(expression_highlights(source, start=start, stop=stop), expected)
+
     def test_exact_arithmetic_matches_fraction_oracle(self):
         rng = random.Random(7361)
         calculator = Calculator()

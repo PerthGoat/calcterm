@@ -217,6 +217,22 @@ class ForthAppTests(unittest.TestCase):
         self.assertEqual(list(self.app.calculator.history), before)
         self.assertEqual(self.app.io.entries[-1], "20")
 
+    def test_blank_stack_strings_survive_saving_and_loading_older_problems(self):
+        self.submit("2+2")
+        self.submit(':forth ""')
+        self.submit(':forth "   "')
+        results = ["4", '""', '"   "']
+        self.assertEqual([item.result for item in self.app.calculator.history], results)
+        for path in (self.app.history_path, self.app.problems_path):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            entries = document if isinstance(document, list) else document["problems"]["Default"]["history"]
+            entries[1]["result"], entries[2]["result"] = "", "   "
+            path.write_text(json.dumps(document), encoding="utf-8")
+        reopened = ConsoleApp(config_path=self.path)
+        self.assertNotIn("load error", reopened.message)
+        self.assertEqual([item.result for item in reopened.calculator.history], results)
+        self.assertTrue(reopened.save_session())
+
     def test_invalid_saved_words_do_not_apply_settings_or_execute_code(self):
         for words in ({"bad": "__import__"}, {"quit": "1"}, ["bad"], {"bad": "if"}):
             with self.subTest(words=words):

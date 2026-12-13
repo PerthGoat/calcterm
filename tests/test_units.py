@@ -2,7 +2,7 @@ import unittest
 
 import sympy as sp
 
-from calc_term import CalcError, Calculator, Quantity, dimension
+from calc_term import CalcError, Calculator, dimension
 
 
 REQUESTED_UNITS = """

@@ -1569,6 +1569,9 @@ class ConsoleTests(unittest.TestCase):
         menus[0]["items"] = [{"label": "bad", "insert": "1", "command": ":quit"}]
         with self.assertRaises(CalcError):
             validate_menus(menus)
+        menus[0]["items"] = [{"label": "bad shortcut", "insert": "1", "key": None}]
+        with self.assertRaisesRegex(CalcError, "quick-select"):
+            validate_menus(menus)
         for command in [":mode wrong", ":precision 1", ":recall wrong", ":unit bad", ":menu 7 Bad",
                         ":menu 1", ":menuadd 1 Bad", ":unset unknown", ":unknown"]:
             with self.subTest(command=command), self.assertRaises(CalcError):

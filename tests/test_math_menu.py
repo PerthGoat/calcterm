@@ -107,6 +107,20 @@ class MathEvaluationTests(unittest.TestCase):
             self.calc.calculate("LU [[1]],lower,lower,perm")
         self.check({"lower*upper": "[[2, 3], [0, 1]]"})
 
+    def test_zero_values_in_vector_and_matrix_operations(self):
+        self.check({"det([[0,0],[0,0]],1/100)": "0", "0▶Polar": "(0)∠(0)",
+                    "[0,0,0]▶Sphere": "[0, 0, 0]", "[0,0,0]▶Sphere▶Rect": "[0, 0, 0]"})
+        for source in ("unitV([0,0])", "unitV([])", "[[0,0]]/0", "seq(x,x,1,2,0)", "nDeriv(x,x,0)"):
+            with self.subTest(source=source), self.assertRaises(CalcError):
+                self.calc.calculate(source)
+
+    def test_irrational_dms_seconds_can_be_recalled(self):
+        for value in ("2.5", "-2.5", "1e-20"):
+            result = self.calc.calculate(value + "▶DMS")
+            recalled = self.calc.parse(result).value
+            assert isinstance(recalled, sp.Expr)
+            self.assertAlmostEqual(float(recalled) / float(value), 1.0)
+
     def test_algebra_calculus_logic_and_strings(self):
         self.check({"solve(x^2=4,x)": "[-2, 2]", "solve([x+y=3,x-y=1],[x,y])": "[[2, 1]]",
                     "solve(x<3,x)": "x < 3",
@@ -132,9 +146,25 @@ class MathEvaluationTests(unittest.TestCase):
         self.assertEqual(self.calc.evaluate("statA").value, sp.Integer(2))
         self.calc.calculate("PowerReg [1,2,3],[2,8,18]")
         power_model = self.calc.evaluate("statRegEq").value
-        self.assertAlmostEqual(float(power_model.subs("x", 4)), 32)
+        prediction = power_model.subs(sp.Symbol("x"), 4)
+        assert isinstance(prediction, sp.Expr)
+        self.assertAlmostEqual(float(prediction), 32)
         self.calc.calculate("RandSeed 13")
         before = self.calc.calculate("randMat(2,2)")
         self.calc.calculate("RandSeed 13")
         self.assertEqual(self.calc.calculate("randMat(2,2)"), before)
         self.check({"rand(-1)": "-1", "rand(1)": "1"})
+
+    def test_new_statistics_replace_old_outputs_and_preserve_user_assignments(self):
+        self.calc.calculate("LinReg [1,2,3],[3,5,7]")
+        self.calc.calculate("42->statB")
+        self.calc.calculate("ShowStat")
+        self.assertIn("statA", self.calc.variables)
+        with self.assertRaises(CalcError):
+            self.calc.calculate("OneVar []")
+        self.assertIn("statRegEq", self.calc.variables)
+        self.calc.calculate("OneVar [5]")
+        self.assertNotIn("statA", self.calc.variables)
+        self.assertNotIn("statRegEq", self.calc.variables)
+        self.assertNotIn("statMeanY", self.calc.variables)
+        self.check({"statB": "42", "statMeanX": "5"})

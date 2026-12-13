@@ -297,6 +297,27 @@ class ExactArithmeticTests(unittest.TestCase):
         self.assertEqual(self.calc.calculate("solve(y^2-4,y)"), "[-2, 2]")
         self.assertEqual(self.calc.calculate("solve(y_m-3_m,y)"), "[3]")
 
+    def test_invalid_polynomial_and_logical_inputs_report_calculator_errors(self):
+        self.calc.calculate("17->saved")
+        for expression in ("factor(sin(x),x)", "cFactor(sin(x),x)", "propFrac(sin(x),x)",
+                           "solve(x<1 or x>2,x)"):
+            with self.subTest(expression=expression), self.assertRaises(CalcError):
+                self.calc.calculate(expression + "->saved")
+            self.assertTrue(self.calc.history[-1].is_error)
+            self.assertEqual(self.calc.answer.value, 17)
+            self.assertEqual(self.calc.variables["saved"].value, 17)
+
+    def test_disjoint_real_intervals_and_nested_expression_scope(self):
+        solution = self.calc.evaluate("solve(x^2>1,x)").value
+        x = sp.Symbol("x")
+        for point in range(-3, 4):
+            self.assertEqual(solution.subs(x, point), abs(point) > 1)
+        self.calc.define_equation("y1", 'expr("x+1")')
+        self.assertEqual(self.calc.calculate("y1(4)"), "5")
+        self.calc.define_equation("y2", 'expr("y2(x)")')
+        with self.assertRaisesRegex(CalcError, "Circular equation reference"):
+            self.calc.calculate("y2(4)")
+
     def test_solution_lists_can_be_recalled_and_reparsed(self):
         result = self.calc.calculate("solve(y^2-2,y)")
         self.assertEqual(self.calc.calculate(result), result)

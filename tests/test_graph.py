@@ -1,8 +1,10 @@
+import gc
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from weakref import ref
 
 from calc_term import CalcError, Calculator, ConsoleApp, Terminal, display_width
 from calcterm.graph import DEFAULT_GRAPH, GraphView, validate_graph_settings
@@ -87,6 +89,20 @@ class GraphTests(unittest.TestCase):
                 self.graph.plot(self.calculator, ["y1"], 41, 15)
                 self.assertGreater(equation.call_count, calls)
                 calls = equation.call_count
+
+    def test_cache_releases_old_quantities_and_reuses_samples_when_only_y_changes(self):
+        self.calculator.define_equation("y1", "x")
+        self.calculator.calculate("seq(x,x,1,100)->data")
+        previous = ref(self.calculator.answer)
+        self.graph.plot(self.calculator, ["y1"], 41, 15)
+        self.graph.settings.update(y_mode="manual", y_min="-20", y_max="20")
+        with patch.object(self.calculator, "equation", side_effect=AssertionError("Unexpected resampling")):
+            plot = self.graph.plot(self.calculator, ["y1"], 41, 15)
+        self.assertEqual((plot.y_min, plot.y_max), (-20, 20))
+        self.calculator.variables.clear()
+        self.calculator.calculate("0")
+        gc.collect()
+        self.assertIsNone(previous())
 
 
 class GraphAppTests(unittest.TestCase):

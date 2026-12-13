@@ -33,18 +33,18 @@ def math_item_kind(entry):
     return entry["kind"]
 
 
-def _build_math_item(entry):
-    key = {"key": entry["key"]}
-    if "items" in entry:
-        return {**key, "label": entry["name"], "items": [_build_math_item(item) for item in entry["items"]]}
+def _math_insertion(entry):
     token = entry["function"]
-    if math_item_kind(entry) == "command" and entry["syntax"] != token:
-        token += " "
-    elif token in ("and", "or", "xor", "∠"):
-        token = f" {token} "
-    elif token == "not":
-        token += " "
-    return {**key, **insert_item(entry["function"], token)}
+    if token == "not" or (math_item_kind(entry) == "command" and entry["syntax"] != token):
+        return token + " "
+    return f" {token} " if token in ("and", "or", "xor", "∠") else token
+
+
+def _build_math_item(entry):
+    if "items" in entry:
+        return {"key": entry["key"], "label": entry["name"],
+                "items": [_build_math_item(item) for item in entry["items"]]}
+    return {"key": entry["key"], "label": entry["function"], "insert": _math_insertion(entry)}
 
 
 def math_menu():
@@ -123,6 +123,8 @@ def categorize_unit_items(registry, items):
 
 def filter_menu_items(items, query):
     """Keep matching categories, or only matching descendants within a category."""
+    if not query:
+        return items
     result = []
     for item in items:
         if query in item["label"].casefold():
@@ -174,14 +176,15 @@ def catalog_items(calculator, menus):
         kind = "constant" if unit.constant else "unit"
         entries[unit.notation] = insert_item(f"{unit.label} ({unit.notation}) - {kind}", unit.notation)
 
-    def reference_entries(reference, items):
-        for entry, item in zip(reference, items):
+    def reference_entries(reference):
+        for entry in reference:
             if "items" in entry:
-                reference_entries(entry["items"], item["items"])
+                reference_entries(entry["items"])
             else:
-                entries[item["insert"]] = insert_item(f"{entry['syntax']} - {math_item_kind(entry)}", item["insert"])
+                token = _math_insertion(entry)
+                entries[token] = insert_item(f"{entry['syntax']} - {math_item_kind(entry)}", token)
 
-    reference_entries(MATH_MENU, math_menu()["items"])
+    reference_entries(MATH_MENU)
 
     def custom_symbols(items):
         for item in items:
@@ -242,8 +245,8 @@ def validate_menus(menus):
             if len(actions) != 1:
                 raise CalcError("Each item needs exactly one action: insert, command, or submenu items.")
             key = item.get("key")
-            if key is not None and (not isinstance(key, str) or len(key) != 1
-                                    or key not in "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if "key" in item and (not isinstance(key, str) or len(key) != 1
+                                  or key not in "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
                 raise CalcError("A quick-select key must be 1–9 or A–Z.")
             action = actions[0]
             if action == "items":

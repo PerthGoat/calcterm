@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from mpmath import mp
 
 from .core import CalcError, Quantity, ZERO, expression_text, is_scalar, sp
-from .math_functions import integer, matrix, scalar, sequence, submatrix, symbol, tolerance_test
+from .math_functions import integer, matrix, scalar, scalar_list, sequence, submatrix, symbol, tolerance_test
 
 
 STAT_FUNCTIONS = {"mean": (1, 2), "variance": (1, 2), "stdDev": (1, 2), "stDevPop": (1, 2), "median": (1, 2),
@@ -24,8 +24,8 @@ class CommandResult:
 
 
 def numeric_list(value):
-    data = sequence(value)
-    if not all(is_scalar(item) and item.is_real is True and item.is_number for item in data):
+    data = scalar_list(value)
+    if not all(item.is_real is True and item.is_number for item in data):
         raise CalcError("Expected a list of real numbers.")
     return data
 
@@ -38,12 +38,15 @@ def weighted_rows(values, size):
         raise CalcError("Data and frequency list lengths must match.")
     if any(weight < 0 for weight in frequencies):
         raise CalcError("Frequencies must be nonnegative.")
-    categories = sequence(values[size + 1]) if len(values) > size + 1 else [None] * length
-    if len(categories) != length:
-        raise CalcError("Data and category list lengths must match.")
-    included = sequence(values[size + 2]) if len(values) > size + 2 else categories
-    rows = [(*row, weight) for *row, weight, category in zip(*columns, frequencies, categories)
-            if weight > 0 and category in included]
+    if len(values) > size + 1:
+        categories = sequence(values[size + 1])
+        if len(categories) != length:
+            raise CalcError("Data and category list lengths must match.")
+        if len(values) > size + 2:
+            included = set(sequence(values[size + 2]))
+            frequencies = [weight if category in included else sp.S.Zero
+                           for weight, category in zip(frequencies, categories)]
+    rows = [row for row in zip(*columns, frequencies) if row[-1] > 0]
     if not rows:
         raise CalcError("At least one observation must have a positive frequency.")
     return rows
@@ -57,12 +60,13 @@ def weighted_median(rows):
     rows = sorted(rows)
     half = sum(weight for _, weight in rows) / 2
     cumulative = 0
-    for index, (value, weight) in enumerate(rows):
+    for index, (value, weight) in enumerate(rows[:-1]):
         cumulative += weight
         if cumulative > half:
             return value
         if cumulative == half:
             return (value + rows[index + 1][0]) / 2
+    return rows[-1][0]
 
 
 def stat_function(name, args, calculator):
@@ -89,10 +93,10 @@ def stat_function(name, args, calculator):
         result = leading * variable ** degree + sum(rng.randint(-9, 9) * variable ** i for i in range(degree))
     else:
         rows = weighted_rows(values, 1)
-        mean = weighted_mean(rows)
         if name == "median":
-            result = weighted_median(rows)
-        elif name == "mean":
+            return Quantity(weighted_median(rows)).checked()
+        mean = weighted_mean(rows)
+        if name == "mean":
             result = mean
         else:
             divisor = sum(weight for _, weight in rows) - (name != "stDevPop")
@@ -100,7 +104,7 @@ def stat_function(name, args, calculator):
                 raise CalcError("Sample variance requires a total frequency greater than one.")
             variance = sum(weight * (value - mean) ** 2 for value, weight in rows) / divisor
             result = variance if name == "variance" else sp.sqrt(variance)
-    return Quantity(result).checked()
+    return Quantity(scalar(result)).checked()
 
 
 def summary(rows, axis):
@@ -133,18 +137,20 @@ def nonlinear_fit(name, rows, precision):
             raise CalcError("Regression requires distinct x values.")
         points = [((x - xmin) / width, y, mp.sqrt(w)) for x, y, w in points]
         ymin, ymax = min(y for _, y, _ in points), max(y for _, y, _ in points)
-        if name == "SinReg":
-            def model(x, a, b, c, d):
-                s, k = mp.sin(b*x + c), mp.cos(b*x + c)
-                return a*s + d, (s, a*x*k, a*k, 1)
+        def sinusoid(x, a, b, c, d):
+            s, k = mp.sin(b*x + c), mp.cos(b*x + c)
+            return a*s + d, (s, a*x*k, a*k, 1)
 
+        def logistic(x, a, b, c):
+            f = 1 / (1 + mp.exp(b - c*x))
+            return a*f, (f, -a*f*(1-f), a*x*f*(1-f))
+
+        if name == "SinReg":
+            model = sinusoid
             starts = [((ymax-ymin)/2, periods*2*mp.pi, phase, (ymax+ymin)/2)
                       for periods in (0.5, 1, 2, 3) for phase in (0, mp.pi/2)]
         else:
-            def model(x, a, b, c):
-                f = 1 / (1 + mp.exp(b - c*x))
-                return a*f, (f, -a*f*(1-f), a*x*f*(1-f))
-
+            model = logistic
             starts = [(2*ymax, steepness/2, steepness) for steepness in (-8, -2, 2, 8)]
 
         def residuals(params):
@@ -175,6 +181,8 @@ def nonlinear_fit(name, rows, precision):
                         break
             if best is None or error < best[0]:
                 best = error, params
+        if best is None or not mp.isfinite(best[0]):
+            raise CalcError("Regression could not find a finite fit.")
         if name == "SinReg":
             a, b, c, d = best[1]
             coefficients = (a, b/width, c - b*xmin/width, d)
@@ -198,7 +206,7 @@ def regress(name, rows, precision):
                        for x, y, w in rows]
         mean_x = weighted_mean([(x, w) for x, _, w in transformed])
         mean_y = weighted_mean([(y, w) for _, y, w in transformed])
-        variance = sum(w * (x - mean_x) ** 2 for x, _, w in transformed)
+        variance = sum((w * (x - mean_x) ** 2 for x, _, w in transformed), sp.S.Zero)
         if variance.is_zero:
             raise CalcError("Regression requires distinct x values.")
         slope = sum(w * (x - mean_x) * (y - mean_y) for x, y, w in transformed) / variance
@@ -306,7 +314,7 @@ def math_command(calculator, name, args):
         count(2, 6)
         value = arg(0)
         if name == "Data▶Mat" and isinstance(value, sp.Tuple):
-            value = sp.ImmutableMatrix(list(value))
+            value = sp.ImmutableMatrix(scalar_list(value))
         result = submatrix(matrix(value), *(arg(index) for index in range(2, len(args))))
         updates[variable(1)] = result
     else:

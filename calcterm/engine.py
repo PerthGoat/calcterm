@@ -6,6 +6,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from functools import cached_property
 import json
+import operator
 from random import Random
 import re
 from typing import cast
@@ -13,12 +14,13 @@ from typing import cast
 from sympy.core.relational import Relational
 from sympy.logic.boolalg import BooleanFunction
 from sympy.matrices.exceptions import MatrixError
+from sympy.polys.polyerrors import BasePolynomialError
 
 from .core import (BITWISE, COMPARISONS, ZERO, CalcError, Quantity, Str, Unit,
                    UnitRegistry, is_scalar, sp, unit_key)
 from .math_functions import (ALIASES, ANGLE_SUFFIXES, ARITIES, CONVERSIONS, ELEMENTWISE, HYPERBOLIC,
                              INVERSE_TRIG, RELATION_ARGUMENTS, TRIG, angle_scale, convert, extended_function,
-                             map_values, minmax, scalar, solve)
+                             map_values, minmax, scalar, solve, text_value)
 from .math_statistics import COMMANDS, STAT_FUNCTIONS, CommandResult, math_command, stat_function
 
 
@@ -33,8 +35,10 @@ LETTERS = r"(?:(?![ʳᵍᵀ])[^\W_])"
 NAME = r"(?:(?![ʳᵍᵀ])[^\W\d_])" + LETTERS + "*"
 MATH_WORD_OPERATORS = {"and": "&", "or": "|", "xor": "xor", "not": "~"}
 LOGICAL_PRECEDENCE = {"or": 2, "xor": 3, "and": 4}
+MATRIX_OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul,
+                     "/": operator.truediv, "^": operator.pow, "**": operator.pow}
 CONVERSION_TOKEN = "|".join(sorted(CONVERSIONS, key=len, reverse=True))
-TOKEN = re.compile(rf"(?P<dms>{DIGITS}°{DIGITS}′(?:{DIGITS}(?:[/\.]{DIGITS})?)″)|"
+TOKEN = re.compile(rf"(?P<dms>{DIGITS}°{DIGITS}′{DIGITS}(?:[/.]{DIGITS})?(?:[eE][+-]?{DIGITS})?″)|"
                    rf"(?P<number>{DIGITS}/{DIGITS}(?=_°?[^\W\d_])|"
                    rf"(?:{DIGITS}(?:\.(?![+\-−*/^])(?:{DIGITS})?)?|\.{DIGITS})(?:[eE][+-]?{DIGITS})?)|"
                    rf"(?P<string>{STRING_LITERAL})|(?P<unit>_°?{NAME})|"
@@ -61,6 +65,8 @@ HISTORY_OPERATORS = {operator: chr(symbol) for symbol, operator in TRANSLATE.ite
                      if operator in ("->", "=>", "*", "-", "<=", ">=", "!=")}
 HISTORY_TOKEN = re.compile(r"(?P<arrow>->|=>)|" + TOKEN.pattern)
 OPEN_PAREN = re.compile(r"\s*\(")
+EVALUATION_ERRORS = (ValueError, TypeError, ArithmeticError, RecursionError, NotImplementedError,
+                     MatrixError, BasePolynomialError, IndexError)
 
 
 def is_boolean(value):
@@ -69,12 +75,16 @@ def is_boolean(value):
 
 def normalize_input(text):
     # Translate supported mathematical symbols into the parser's operator spellings.
+    if '"' not in text:
+        return text.translate(TRANSLATE).strip()
     return "".join(piece if index % 2 else piece.translate(TRANSLATE)
                    for index, piece in enumerate(QUOTED_TEXT.split(text))).strip()
 
 
 def split_calculation(text, delimiter, *, arguments=False):
     """Split outside quoted strings and, for command arguments, outside brackets."""
+    if delimiter not in text:
+        return [text.strip()]
     parts = []
     start = depth = 0
     pattern = re.compile(STRING_LITERAL + "|" + re.escape(delimiter) + r"|[()\[\]]")
@@ -94,7 +104,8 @@ def split_calculation(text, delimiter, *, arguments=False):
 def _expand_base_literals(text: str, registry: UnitRegistry) -> str:
     def convert(match: re.Match[str]) -> str:
         prefix, digits = match.groups()
-        if (match.start() and text[match.start() - 1] == ".") or text[match.end():match.end() + 1] == ".":
+        fragment = match.string
+        if (match.start() and fragment[match.start() - 1] == ".") or fragment[match.end():match.end() + 1] == ".":
             raise CalcError("Base-prefixed numbers must be integers.")
         parts = digits.split("_")
         number, suffix = parts[0], ""
@@ -113,6 +124,10 @@ def _expand_base_literals(text: str, registry: UnitRegistry) -> str:
             raise CalcError(f"Invalid digits in base-{BASES[prefix.lower()]} literal 0{prefix}{number}.") from None
         return str(value) + suffix
 
+    if "0" not in text:
+        return text
+    if '"' not in text:
+        return BASE_LITERAL.sub(convert, text)
     return "".join(piece if index % 2 else BASE_LITERAL.sub(convert, piece)
                    for index, piece in enumerate(QUOTED_TEXT.split(text)))
 
@@ -292,6 +307,11 @@ class Parser:
                 if token in EQUATION_NAMES:
                     left = self.calculator.equation(token, args, self.equation_stack,
                                                     self.validating_equation)
+                elif token == "expr" and len(args) == 1:
+                    # Nested expressions share the equation's local x and recursion checks.
+                    left = self.calculator.parse(text_value(args[0].value), local_variables=self.local_variables,
+                                                 equation_stack=self.equation_stack,
+                                                 validating_equation=self.validating_equation)
                 else:
                     left = self.calculator.function(token, args)
             elif token in self.dependent_functions:
@@ -372,12 +392,12 @@ class Parser:
                     if argument.dims != ZERO:
                         raise CalcError("A logarithm base must be dimensionless.")
                     base = argument.value
-                left = convert(token, left, self.calculator.mode, base).checked()
+                left = convert(token, left, self.calculator.mode, base, precision=self.calculator.precision).checked()
                 continue
             if token in COMPARISONS and minimum <= 5 and not self.unit_only:
                 # Compare adjacent operands in a chain, after all arithmetic.
                 previous = left
-                result = True
+                result = sp.true
                 while self.peek()[1] in COMPARISONS:
                     op = self.take()[1]
                     right = self.expression(6)
@@ -385,13 +405,14 @@ class Parser:
                     if self.preserve_relation:
                         if previous.dims != right.dims:
                             raise CalcError("Cannot compare quantities with different dimensions.")
-                        result = sp.And(result, COMPARISONS[op](scalar(previous.value), scalar(right.value), evaluate=False),
-                                        evaluate=False)
+                        relation = COMPARISONS[op](scalar(previous.value), scalar(right.value), evaluate=False)
+                        result = sp.And(result, relation)
                     else:
                         comparison = previous.compare(op, right)
-                        result = result and comparison.value is sp.true
+                        if comparison.value is sp.false:
+                            result = sp.false
                     previous = right
-                left = Quantity(result if self.preserve_relation else sp.true if result else sp.false)
+                left = Quantity(result)
                 continue
             # Arithmetic binds before shifts, AND, XOR, and OR; all bind before
             # comparisons. Infix xor is recognized before implicit multiplication.
@@ -446,12 +467,12 @@ class Parser:
             if token in ELEMENTWISE:
                 operator = ELEMENTWISE[token]
                 return Quantity(map_values(lambda a, b: Quantity(a).arithmetic(operator, Quantity(b)).value, lhs, rhs))
-            if token in ("+", "-", "*", "/", "^", "**"):
-                operation = {"+": lambda: lhs + rhs, "-": lambda: lhs - rhs, "*": lambda: lhs * rhs,
-                             "/": lambda: lhs / rhs, "^": lambda: lhs ** rhs, "**": lambda: lhs ** rhs}
+            if token in MATRIX_OPERATIONS:
                 if token == "/" and isinstance(rhs, sp.MatrixBase):
                     raise CalcError("Use multiplication by the inverse to divide by a matrix.")
-                return Quantity(operation[token]())
+                if token == "/" and rhs == 0:
+                    raise CalcError("Division by zero.")
+                return Quantity(MATRIX_OPERATIONS[token](lhs, rhs))
         return left.arithmetic("^" if token == "**" else token, right)
 
 
@@ -461,6 +482,11 @@ class HistoryEntry:
     source: str
     result: str
     is_error: bool = False
+
+    @classmethod
+    def command_result(cls, source, result):
+        # Blank Forth stack strings need a visible, recallable history value.
+        return cls(source, result if result.strip() else json.dumps(result))
 
     @property
     def line(self):
@@ -505,6 +531,7 @@ class Calculator:
         self.answer = Quantity(sp.S.Zero)
         self.random = Random(0)
         self.statistics = {}
+        self._stat_variables: set[str] = set()
         self.unit_definitions = {}
         self.set_mode(mode)
         self.set_precision(precision)
@@ -541,8 +568,7 @@ class Calculator:
             return Parser(self, normalize_input(text), **context).parse()
         except CalcError:
             raise
-        except (ValueError, TypeError, ZeroDivisionError, RecursionError, OverflowError, NotImplementedError,
-                MatrixError, IndexError) as exc:
+        except EVALUATION_ERRORS as exc:
             raise CalcError(f"Cannot evaluate this expression: {exc}") from None
 
     def evaluate(self, text, record=True, *, approximate=False):
@@ -565,9 +591,16 @@ class Calculator:
                 # Keep invalid input verbatim, including malformed numeric literals.
                 self.history.append(HistoryEntry(source, str(exc), is_error=True))
             raise
-        self.variables.update(evaluated.variables)
-        if evaluated.statistics is not None:
+        if evaluated.statistics is not None and evaluated.variables:
+            # A smaller result set must not leave coefficients from an earlier
+            # fit. An explicit user assignment takes ownership of its name.
+            for name in self._stat_variables:
+                self.variables.pop(name, None)
+            self._stat_variables = set(evaluated.variables)
             self.statistics = evaluated.statistics
+        elif evaluated.variables:
+            self._stat_variables.difference_update(evaluated.variables)
+        self.variables.update(evaluated.variables)
         self.answer = value
         return value, result
 
@@ -582,10 +615,9 @@ class Calculator:
             try:
                 args = split_calculation(command_text[0], ",", arguments=True) if command_text else []
                 return math_command(self, command, args)
-            except (ValueError, TypeError, ZeroDivisionError, RecursionError, OverflowError, NotImplementedError,
-                    MatrixError, IndexError) as exc:
-                if isinstance(exc, CalcError):
-                    raise
+            except CalcError:
+                raise
+            except EVALUATION_ERRORS as exc:
                 raise CalcError(f"Cannot run {command}: {exc}") from None
         assignment = None
         parts = split_calculation(text, "->")
@@ -684,7 +716,7 @@ class Calculator:
         self.registry.add(name, "user-defined: " + expression, "Custom", value.value, value.dims)
         self.unit_definitions[name] = definition
 
-    def function(self, name, args):
+    def function(self, name: str, args):
         # Validate argument counts and types before dispatching allowed SymPy operations.
         name = ALIASES.get(name, name)
         accepted = FUNCTION_ARITIES.get(name, (1,))

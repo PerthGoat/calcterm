@@ -262,7 +262,7 @@ class ConsoleApp(SessionStorage):
             raise
         self.io.append("".join(self.forth.output) or self.message)
         if record_output and result is not None:
-            self.calculator.history.append(HistoryEntry(text, result))
+            self.calculator.history.append(HistoryEntry.command_result(text, result))
             self.save_history()
 
     def is_command_input(self, text):
@@ -603,9 +603,10 @@ class ConsoleApp(SessionStorage):
         if not self.syntax_colors:
             return
         spans = self.syntax_highlights.setdefault(row, [])
-        for first, last, kind in expression_highlights(text):
-            if last > offset:
-                spans.append((column + max(first, offset) - offset, column + last - offset, kind))
+        width = self._click_size[0]
+        stop = offset + width - column if width and text.isascii() else None
+        for first, last, kind in expression_highlights(text, start=offset, stop=stop):
+            spans.append((column + max(first, offset) - offset, column + last - offset, kind))
 
     def mask_syntax_highlights(self, row, first, last):
         spans = []
@@ -879,21 +880,23 @@ class ConsoleApp(SessionStorage):
 
     def catalog_matches(self) -> list[dict[str, str]]:
         query = self.catalog_filter.casefold()
+        if not query:
+            return self.catalog_entries
         return [item for item in self.catalog_entries
                 if query in item["label"].casefold() or query in item["insert"].casefold()]
 
     def handle_catalog_key(self, key):
-        items = self.catalog_matches()
         if key in ("ESC", "F6"):
             self.catalog_open = False
             self.message = "Catalog closed."
         elif key in ("UP", "DOWN", "PAGEUP", "PAGEDOWN", "HOME", "END"):
+            items = self.catalog_matches()
             if key in ("HOME", "END"):
                 self.catalog_index = 0 if key == "HOME" else max(0, len(items) - 1)
             else:
                 delta = {"UP": -1, "DOWN": 1, "PAGEUP": -self.catalog_rows, "PAGEDOWN": self.catalog_rows}[key]
                 self.catalog_index = max(0, min(len(items) - 1, self.catalog_index + delta))
-        elif key == "ENTER" and items:
+        elif key == "ENTER" and (items := self.catalog_matches()):
             item = items[min(self.catalog_index, len(items) - 1)]
             self.insert(item["insert"])
             self.catalog_open = False
@@ -904,6 +907,9 @@ class ConsoleApp(SessionStorage):
         elif len(key) == 1 and key.isprintable():
             self.catalog_filter += key
             self.catalog_index = 0
+        if not self.catalog_open:
+            self.catalog_entries = []
+            self.catalog_filter = ""
 
     def catalog_frame(self, lines, width, height):
         # Use nearly the whole terminal while retaining a centered modal border.
@@ -1132,7 +1138,9 @@ class ConsoleApp(SessionStorage):
         # Choose a visible history window that follows either the newest result
         # or the older entry currently selected with the navigation keys.
         index = None if self.io_open else self.history_index
-        history = list(self.calculator.history)
+        # IO and Help replace the entire history panel. Skip formatting and
+        # syntax highlighting those hidden calculations on every redraw.
+        history = [] if self.io_open or self.help_open else list(self.calculator.history)
         last_start = max(0, len(history) - self.history_rows)
         if index is None:
             self.history_start = last_start
@@ -1154,9 +1162,9 @@ class ConsoleApp(SessionStorage):
                     first = 0 if self.history_part == "expression" else len(source) + 3
                     last = len(source) if self.history_part == "expression" else len(content)
                     available = width - display_width(prefix)
-                    if first and display_width(content[:last]) > available:
+                    remaining = display_width(content) if first else 0
+                    if remaining > available:
                         # Scroll the selected row so a result after a long expression is visible.
-                        remaining = display_width(content[:last])
                         while offset < first and remaining > available - 1:
                             remaining -= display_width(content[offset])
                             offset += 1
@@ -1165,10 +1173,9 @@ class ConsoleApp(SessionStorage):
                 line = prefix + content[offset:]
                 expression = source if entry.is_error else content
                 self.highlight_expression(len(lines), expression, column=len(prefix), offset=offset)
-                if not (self.io_open or self.help_open):
-                    boundary = width if entry.is_error else display_width(prefix + content[offset:len(source) + 3])
-                    self._click_region(len(lines), 0, boundary, _HistoryTarget(j, "expression"))
-                    self._click_region(len(lines), boundary, width, _HistoryTarget(j, "result"))
+                boundary = width if entry.is_error else display_width(prefix + content[offset:len(source) + 3])
+                self._click_region(len(lines), 0, boundary, _HistoryTarget(j, "expression"))
+                self._click_region(len(lines), boundary, width, _HistoryTarget(j, "result"))
             else:
                 line = "  (history is empty)" if i == 0 else ""
             lines.append(line)

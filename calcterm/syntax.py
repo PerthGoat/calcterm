@@ -16,10 +16,26 @@ SYNTAX_COLORS = {"number": "38;2;184;134;11", "function": "94", "constant": "95"
 SYNTAX_COLORS.update({f"graph{index}": color for index, color in enumerate(GRAPH_COLORS)})
 
 
-def expression_highlights(text) -> list[tuple[int, int, str]]:
-    """Lex incomplete input for display without parsing or evaluating it."""
+def expression_highlights(text, *, start=0, stop=None) -> list[tuple[int, int, str]]:
+    """Return whole token spans intersecting the visible character range."""
     spans: list[tuple[int, int, str]] = []
-    for match in SYNTAX_TOKEN.finditer(text):
+    # Resume at a nearby token boundary when scrolled. A quoted string can
+    # contain any delimiter, so lex from the beginning if one might be open.
+    scan = 0
+    start = min(len(text), max(0, start))
+    if start == len(text) or (stop is not None and stop <= start):
+        return spans
+    if start and '"' not in text:
+        for index in range(start - 1, max(-1, start - 128), -1):
+            char = text[index]
+            if char in " ()[],&|~^%" or (char in "+-" and index and text[index - 1] not in "eE."):
+                scan = index + 1
+                break
+    for match in SYNTAX_TOKEN.finditer(text, scan):
+        if stop is not None and match.start() >= stop:
+            break
+        if match.end() <= start:
+            continue
         kind, token = match.lastgroup, match.group()
         if kind in ("base", "dms"):
             kind = "number"
@@ -39,13 +55,15 @@ def expression_highlights(text) -> list[tuple[int, int, str]]:
         if kind is not None and kind in SYNTAX_COLORS:
             spans.append((match.start(), match.end(), kind))
     command = re.match(r"\s*(:[^\s:;]+)", text)
-    if command:
+    if command and command.end(1) > start and (stop is None or command.start(1) < stop):
         spans.append((*command.span(1), "command"))
     return spans
 
 
 def colorize_line(text, spans=(), selected=None):
     """Apply colors after layout; inverse selection takes precedence over syntax."""
+    if not spans and selected is None:
+        return text
     styles = [""] * len(text)
     for first, last, kind in spans:
         first, last = max(0, first), min(len(text), last)

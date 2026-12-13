@@ -75,14 +75,18 @@ class SessionStorage(ABC):
             raise CalcError("History must be a list of calculations.")
         entries = []
         for item in data:
-            if not isinstance(item, dict) or any(
-                not isinstance(item.get(key), str) or not item[key].strip()
-                for key in ("source", "result")
-            ):
+            if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("source", "result")):
                 raise CalcError("Each history entry needs source and result strings.")
-            if not isinstance(item.get("is_error", False), bool):
+            source, result, is_error = item["source"], item["result"], item.get("is_error", False)
+            if not isinstance(is_error, bool):
                 raise CalcError("History is_error must be true or false.")
-            entries.append(HistoryEntry(item["source"], item["result"], item.get("is_error", False)))
+            if not is_error and not result.strip() and (source.lstrip().startswith(":") or ";" in source):
+                # Older versions saved blank Forth string results verbatim.
+                entries.append(HistoryEntry.command_result(source, result))
+            elif source.strip() and result.strip():
+                entries.append(HistoryEntry(source, result, is_error))
+            else:
+                raise CalcError("Each history entry needs source and result strings.")
         return entries
 
     def problem_snapshot(self):

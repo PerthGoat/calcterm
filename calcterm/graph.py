@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import math
 import sys
+from weakref import ref
 
 from .core import CalcError, Quantity, ZERO, expression_text, is_scalar, sp
 from .editing import edit_text
@@ -137,10 +138,12 @@ class GraphView:
     def plot(self, calculator, names, columns, rows):
         columns, rows = max(1, columns), max(1, rows)
         names = tuple(names)
-        sample_key = (id(calculator), columns, tuple(self.settings.items()), names,
-                      tuple(calculator.equations.items()), tuple(calculator.variables.items()),
-                      calculator.answer, calculator.mode, calculator.precision, tuple(calculator.unit_definitions.items()))
-        key = sample_key, rows
+        # Cache samples without keeping old answers and cleared variables alive.
+        variables = tuple((name, ref(value)) for name, value in calculator.variables.items())
+        sample_key = (ref(calculator), columns, self.settings["x_min"], self.settings["x_max"], names,
+                      tuple(calculator.equations.items()), variables, ref(calculator.answer),
+                      calculator.mode, calculator.precision, tuple(calculator.unit_definitions.items()))
+        key = sample_key, rows, self.settings["y_mode"], self.settings["y_min"], self.settings["y_max"]
         if self._plot_cache is not None and self._plot_cache[0] == key:
             return self._plot_cache[1]
         x_min, x_max, xs, curves = self._samples(calculator, names, columns, sample_key)

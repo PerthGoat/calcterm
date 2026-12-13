@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import json
 import operator
 import sys
+from typing import TypeGuard
 import unicodedata
 
 # Exact integers should not be truncated by Python's decimal string limit.
@@ -33,7 +34,7 @@ BITWISE = {"&": operator.and_, "|": operator.or_, "xor": operator.xor,
            "<<": operator.lshift, ">>": operator.rshift}
 
 
-def is_scalar(value):
+def is_scalar(value: object) -> TypeGuard[sp.Expr]:
     return isinstance(value, sp.Expr) and not isinstance(value, sp.MatrixExpr)
 
 
@@ -51,6 +52,10 @@ def dimension(**powers):
 
 def combine_dims(left, right, sign=1):
     # Multiplication adds dimension powers; division subtracts them.
+    if right == ZERO:
+        return left
+    if left == ZERO and sign == 1:
+        return right
     return tuple(a + sign * b for a, b in zip(left, right))
 
 
@@ -139,7 +144,7 @@ class Quantity:
                 raise CalcError("An exponent must be dimensionless.")
             if self.dims != ZERO and not isinstance(other.value, sp.Rational):
                 raise CalcError("A dimensioned base requires an exact rational exponent.")
-            dims = tuple(d * other.value for d in self.dims)
+            dims = ZERO if self.dims == ZERO else tuple(d * other.value for d in self.dims)
             display = None
             if self.display and other.value.is_Rational and other.value != 0:
                 notation = self.display.notation
@@ -203,7 +208,9 @@ def expression_text(value, full_prec: bool | str = "auto"):
     if isinstance(value, sp.Tuple):
         return "[" + ", ".join(expression_text(x, full_prec) for x in value) + "]"
     if isinstance(value, sp.MatrixBase):
-        return expression_text(sp.Tuple(*(sp.Tuple(*row) for row in value.tolist())), full_prec)
+        rows = ("[" + ", ".join(expression_text(item, full_prec) for item in row) + "]"
+                for row in value.tolist())
+        return "[" + ", ".join(rows) + "]"
     if isinstance(value, Str):
         return json.dumps(value.name, ensure_ascii=False)
     return CalculatorPrinter({"full_prec": full_prec}).doprint(value).replace("**", "^")
